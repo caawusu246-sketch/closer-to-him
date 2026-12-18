@@ -1,16 +1,22 @@
-
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { createClient } from "@supabase/supabase-js";
 import {
   BookOpen, Check, ChevronRight, Heart, Moon, PenLine, Plus,
-  Sun, Users, LogOut, Highlighter, Trash2, Save, Copy, Link2
+  Sun, Users, Highlighter, Trash2, Save, Copy, Link2, ArrowLeft
 } from "lucide-react";
 
 const url = import.meta.env.VITE_SUPABASE_URL as string | undefined;
 const key = import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined;
 const db = url && key ? createClient(url, key) : null;
 
-type Note = { id: string; title: string; body: string; updatedAt: string };
+type Note = {
+  id: string;
+  title: string;
+  body: string;
+  updatedAt: string;
+  shared?: boolean;
+};
+
 type Data = {
   morningDone: boolean;
   eveningDone: boolean;
@@ -26,6 +32,7 @@ const blank: Data = {
 };
 
 const uid = () => crypto.randomUUID();
+
 const day = Math.floor(
   (Date.now() - new Date(new Date().getFullYear(), 0, 0).getTime()) / 86400000
 );
@@ -172,6 +179,7 @@ function App() {
   const [name, setName] = useState(localStorage.getItem("cth-name") || "");
   const [nameInput, setNameInput] = useState("");
   const [tab, setTab] = useState("Today");
+  const [history, setHistory] = useState<string[]>([]);
   const [data, setData] = useState<Data>(blank);
   const [loaded, setLoaded] = useState(false);
   const [coupleId, setCoupleId] = useState(localStorage.getItem("cth-couple-id") || "");
@@ -186,16 +194,37 @@ function App() {
   const [prayer, setPrayer] = useState("");
   const [editor, setEditor] = useState<HTMLTextAreaElement | null>(null);
   const [ready, setReady] = useState(false);
+  const [noteTouched, setNoteTouched] = useState(false);
+  const saveTimer = useRef<number | null>(null);
 
   const morning = mornings[day % mornings.length];
   const evening = evenings[day % evenings.length];
+
   const greeting = useMemo(() =>
     new Date().getHours() < 12 ? "Good morning" :
     new Date().getHours() < 18 ? "Good afternoon" : "Good evening", []);
 
+  function navigate(next: string) {
+    if (next === tab) return;
+    setHistory(h => [...h, tab]);
+    setTab(next);
+  }
+
+  function goBack() {
+    setHistory(h => {
+      if (!h.length) {
+        setTab("Today");
+        return [];
+      }
+      setTab(h[h.length - 1]);
+      return h.slice(0, -1);
+    });
+  }
+
   useEffect(() => {
     if (!name) return;
     let live = true;
+
     (async () => {
       if (db) {
         const { data: session } = await db.auth.getSession();
@@ -206,61 +235,118 @@ function App() {
       }
       if (live) setReady(true);
     })();
+
     return () => { live = false; };
   }, [name]);
 
   useEffect(() => {
     if (!name || !ready) return;
     let live = true;
+
     (async () => {
+      let localData: Data = blank;
+
+      try {
+        const saved = localStorage.getItem("cth-local");
+        if (saved) localData = { ...blank, ...JSON.parse(saved) };
+      } catch {
+        // Ignore invalid local data.
+      }
+
+      if (live) setData(localData);
+
       if (db && coupleId) {
         const { data: row, error } = await db
-          .from("shared_state").select("data").eq("couple_id", coupleId).maybeSingle();
-        if (error) setStatus("Could not load shared data. Check the Supabase setup.");
-        else if (row?.data && live) setData({ ...blank, ...row.data });
-      } else {
-        try {
-          const saved = localStorage.getItem("cth-local");
-          if (saved) setData({ ...blank, ...JSON.parse(saved) });
-        } catch { /* Ignore invalid local data. */ }
+          .from("shared_state")
+          .select("data")
+          .eq("couple_id", coupleId)
+          .maybeSingle();
+
+        if (error) {
+          setStatus("Could not load shared data. Your local data is still available.");
+        } else if (row?.data && live) {
+          const remote = { ...blank, ...row.data } as Data;
+
+          setData({
+            ...remote,
+            notes: [
+              ...localData.notes.filter(n => !n.shared),
+              ...remote.notes.map(n => ({ ...n, shared: true }))
+            ]
+          });
+        }
       }
+
       if (live) setLoaded(true);
     })();
+
     return () => { live = false; };
   }, [name, ready, coupleId]);
 
   useEffect(() => {
     if (!loaded || !name) return;
+
+    try {
+      localStorage.setItem("cth-local", JSON.stringify(data));
+    } catch {
+      setStatus("Could not save locally. Your device storage may be full.");
+    }
+
     const timer = window.setTimeout(async () => {
       if (db && coupleId) {
+        const sharedData = {
+          ...data,
+          notes: data.notes.filter(n => n.shared)
+        };
+
         const { error } = await db.from("shared_state").upsert(
-          { couple_id: coupleId, data, updated_at: new Date().toISOString() },
+          {
+            couple_id: coupleId,
+            data: sharedData,
+            updated_at: new Date().toISOString()
+          },
           { onConflict: "couple_id" }
         );
-        if (error) setStatus("Sync failed. Check Supabase policies and setup.");
-      } else {
-        localStorage.setItem("cth-local", JSON.stringify(data));
+
+        if (error) setStatus("Sync failed. Your local changes are still saved.");
       }
     }, 600);
+
     return () => window.clearTimeout(timer);
   }, [data, loaded, name, coupleId]);
 
   useEffect(() => {
     if (!db || !coupleId || !loaded) return;
+
     const channel = db.channel("couple-" + coupleId)
       .on("postgres_changes", {
-        event: "*", schema: "public", table: "shared_state",
+        event: "*",
+        schema: "public",
+        table: "shared_state",
         filter: "couple_id=eq." + coupleId
       }, payload => {
         const incoming = (payload.new as { data?: Data })?.data;
-        if (incoming) setData({ ...blank, ...incoming });
+
+        if (incoming) {
+          setData(current => ({
+            ...current,
+            ...incoming,
+            notes: [
+              ...current.notes.filter(n => !n.shared),
+              ...((incoming.notes || []).map(n => ({ ...n, shared: true })))
+            ]
+          }));
+        }
       }).subscribe();
+
     return () => { void db.removeChannel(channel); };
   }, [coupleId, loaded]);
 
   async function ensureSession() {
     if (!db) throw new Error("Supabase URL or anon key is missing in GitHub deployment secrets.");
+
     const { data: session } = await db.auth.getSession();
+
     if (!session.session) {
       const { error } = await db.auth.signInAnonymously();
       if (error) throw error;
@@ -268,114 +354,209 @@ function App() {
   }
 
   async function createPair() {
-    if (!db) { setStatus("Supabase is not configured in this deployment."); return; }
+    if (!db) {
+      setStatus("Supabase is not configured in this deployment.");
+      return;
+    }
+
     setBusy(true);
+
     try {
       await ensureSession();
-      const { data: result, error } = await db.rpc("create_couple", { p_name: name });
+
+      const { data: result, error } = await db.rpc("create_couple", {
+        p_name: name
+      });
+
       if (error) throw error;
+
       const row = Array.isArray(result) ? result[0] : result;
+
       localStorage.setItem("cth-couple-id", row.couple_id);
       localStorage.setItem("cth-invite", row.invite_code);
+
       setCoupleId(row.couple_id);
       setInvite(row.invite_code);
       setLoaded(false);
-      setData(blank);
-      setStatus("Shared space created. Send the code to your partner.");
+      setStatus("Shared space created. Your private journal entries remain private.");
     } catch (e) {
       setStatus(e instanceof Error ? e.message : "Could not create shared space.");
-    } finally { setBusy(false); }
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function joinPair() {
-    if (!db) { setStatus("Supabase is not configured in this deployment."); return; }
+    if (!db) {
+      setStatus("Supabase is not configured in this deployment.");
+      return;
+    }
+
     setBusy(true);
+
     try {
       await ensureSession();
+
       const { data: result, error } = await db.rpc("join_couple", {
-        p_code: joinCode.trim().toUpperCase(), p_name: name
+        p_code: joinCode.trim().toUpperCase(),
+        p_name: name
       });
+
       if (error) throw error;
+
       const row = Array.isArray(result) ? result[0] : result;
+
       localStorage.setItem("cth-couple-id", row.couple_id);
       localStorage.setItem("cth-invite", row.invite_code);
+
       setCoupleId(row.couple_id);
       setInvite(row.invite_code);
       setLoaded(false);
-      setStatus("Connected. Your shared space is ready.");
+      setStatus("Connected. Your private journal entries remain private.");
     } catch (e) {
       setStatus(e instanceof Error ? e.message : "Could not join with that code.");
-    } finally { setBusy(false); }
+    } finally {
+      setBusy(false);
+    }
   }
 
   function enter() {
     const clean = nameInput.trim();
     if (!clean) return;
+
     localStorage.setItem("cth-name", clean);
     setName(clean);
     setReady(false);
     setLoaded(false);
   }
 
-  function signOut() {
-    localStorage.removeItem("cth-name");
-    setName("");
-    setNameInput("");
-    setReady(false);
-  }
-
   function newNote() {
     setNoteId("");
     setNoteTitle("");
     setNoteBody("");
+    setNoteTouched(false);
   }
 
   function openNote(note: Note) {
+    if (saveTimer.current) window.clearTimeout(saveTimer.current);
     setNoteId(note.id);
     setNoteTitle(note.title);
     setNoteBody(note.body);
+    setNoteTouched(false);
   }
 
   function saveNote() {
     if (!noteTitle.trim() && !noteBody.trim()) return;
+
+    const existing = data.notes.find(n => n.id === noteId);
+
     const note: Note = {
       id: noteId || uid(),
       title: noteTitle.trim() || "Untitled reflection",
       body: noteBody,
-      updatedAt: new Date().toISOString()
+      updatedAt: new Date().toISOString(),
+      shared: existing?.shared ?? false
     };
+
     setData(d => ({
       ...d,
       notes: [note, ...d.notes.filter(n => n.id !== note.id)]
     }));
+
     setNoteId(note.id);
     setNoteTitle(note.title);
-    setStatus("Journal entry saved.");
+    setNoteTouched(false);
+    setStatus("Journal entry saved on this device.");
+  }
+
+  function toggleShare() {
+    if (!noteId) {
+      saveNote();
+      setStatus("Save your entry first, then you can share it.");
+      return;
+    }
+
+    if (!coupleId) {
+      setStatus("Connect with your partner in Together before sharing entries.");
+      return;
+    }
+
+    setData(d => ({
+      ...d,
+      notes: d.notes.map(n =>
+        n.id === noteId ? { ...n, shared: !n.shared } : n
+      )
+    }));
+
+    const current = data.notes.find(n => n.id === noteId);
+    setStatus(current?.shared
+      ? "This entry is now private."
+      : "This entry will be shared with your partner.");
   }
 
   function highlight() {
     if (!editor) return;
+
     const start = editor.selectionStart;
     const end = editor.selectionEnd;
+
     if (start === end) {
       setStatus("Select text in your entry first, then tap Highlight selection.");
       return;
     }
-    setNoteBody(v => v.slice(0, start) + "==" + v.slice(start, end) + "==" + v.slice(end));
+
+    setNoteBody(v =>
+      v.slice(0, start) + "==" + v.slice(start, end) + "==" + v.slice(end)
+    );
+    setNoteTouched(true);
   }
 
   function verseNote(ref: string, text: string) {
-    setTab("Journal");
+    navigate("Journal");
     setNoteId("");
     setNoteTitle(ref);
     setNoteBody("Scripture: " + ref + "\n\n==" + text + "==\n\nWhat this means to me:\n");
+    setNoteTouched(true);
   }
 
   function addPrayer() {
     if (!prayer.trim()) return;
-    setData(d => ({ ...d, prayers: [prayer.trim(), ...d.prayers] }));
+
+    setData(d => ({
+      ...d,
+      prayers: [prayer.trim(), ...d.prayers]
+    }));
+
     setPrayer("");
   }
+
+  // Automatically save the current journal draft while typing.
+  useEffect(() => {
+    if (!loaded || tab !== "Journal" || !noteTouched) return;
+    if (!noteTitle.trim() && !noteBody.trim()) return;
+
+    const timer = window.setTimeout(() => {
+      const existing = data.notes.find(n => n.id === noteId);
+
+      const note: Note = {
+        id: noteId || uid(),
+        title: noteTitle.trim() || "Untitled reflection",
+        body: noteBody,
+        updatedAt: new Date().toISOString(),
+        shared: existing?.shared ?? false
+      };
+
+      setData(d => ({
+        ...d,
+        notes: [note, ...d.notes.filter(n => n.id !== note.id)]
+      }));
+
+      setNoteId(note.id);
+      setNoteTouched(false);
+    }, 900);
+
+    return () => window.clearTimeout(timer);
+  }, [noteTitle, noteBody, noteTouched, tab, loaded]);
 
   if (!name) {
     return (
@@ -384,13 +565,21 @@ function App() {
           <div className="brand-mark"><Heart size={22} /></div>
           <p className="eyebrow">A SHARED DAILY RHYTHM</p>
           <h1>Closer to Him</h1>
-          <p className="muted center">Grow in faith, love and understanding — one day at a time.</p>
+          <p className="muted center">
+            Grow in faith, love and understanding — one day at a time.
+          </p>
           <label>Your name
-            <input value={nameInput} onChange={e => setNameInput(e.target.value)}
-              onKeyDown={e => e.key === "Enter" && enter()} placeholder="Enter your name" />
+            <input
+              value={nameInput}
+              onChange={e => setNameInput(e.target.value)}
+              onKeyDown={e => e.key === "Enter" && enter()}
+              placeholder="Enter your name"
+            />
           </label>
-          <button className="primary full" onClick={enter}>Enter the app <ChevronRight size={17} /></button>
-          <p className="tiny muted">No email or password. Your name is all you need.</p>
+          <button className="primary full" onClick={enter}>
+            Enter the app <ChevronRight size={17} />
+          </button>
+          <p className="tiny muted">Your name is saved on this device.</p>
         </div>
       </main>
     );
@@ -403,36 +592,64 @@ function App() {
           <div className="brand-mark"><Heart size={19} /></div>
           <div><strong>Closer to Him</strong><small>Faith, together</small></div>
         </div>
+
         <nav>
           {["Today", "Bible study", "Journal", "Prayer list", "Together"].map(item => (
-            <button key={item} className={tab === item ? "nav-active" : ""} onClick={() => setTab(item)}>
-              {item === "Today" ? <Sun /> : item === "Bible study" ? <BookOpen /> :
-                item === "Journal" ? <PenLine /> : item === "Prayer list" ? <Heart /> : <Users />}
+            <button
+              key={item}
+              className={tab === item ? "nav-active" : ""}
+              onClick={() => navigate(item)}
+            >
+              {item === "Today" ? <Sun /> :
+                item === "Bible study" ? <BookOpen /> :
+                item === "Journal" ? <PenLine /> :
+                item === "Prayer list" ? <Heart /> : <Users />}
               {item}
             </button>
           ))}
         </nav>
+
         <div className="sidebar-bottom">
           <span className="avatar">{name[0]?.toUpperCase()}</span>
-          <div className="user-email">{name}</div>
-          <button className="icon-button" onClick={signOut}><LogOut size={17} /></button>
+          <div className="user-email">{name}<small>Name saved</small></div>
         </div>
       </aside>
 
       <main className="main-content">
         <header className="topbar">
-          <div><p className="eyebrow">YOUR DAILY WALK</p><h2>{greeting}, {name}.</h2></div>
-          <div className="date-label">{new Date().toLocaleDateString(undefined, {
-            weekday: "long", month: "long", day: "numeric"
-          })}</div>
+          <div className="topbar-title">
+            {tab !== "Today" && (
+              <button className="back-button" onClick={goBack}>
+                <ArrowLeft size={16} /> Back
+              </button>
+            )}
+            <div>
+              <p className="eyebrow">YOUR DAILY WALK</p>
+              <h2>{greeting}, {name}.</h2>
+            </div>
+          </div>
+
+          <div className="date-label">
+            {new Date().toLocaleDateString(undefined, {
+              weekday: "long",
+              month: "long",
+              day: "numeric"
+            })}
+          </div>
         </header>
 
-        {status && <div className="status-message">{status}<button onClick={() => setStatus("")}>×</button></div>}
+        {status && (
+          <div className="status-message">
+            {status}
+            <button onClick={() => setStatus("")}>×</button>
+          </div>
+        )}
 
         {tab === "Today" && (
           <div className="content-grid">
             <section className="welcome-card">
-              <div><p className="eyebrow light">TODAY'S INVITATION</p>
+              <div>
+                <p className="eyebrow light">TODAY'S INVITATION</p>
                 <h1>Make room for<br />what matters.</h1>
                 <p>A little Scripture. An honest prayer. A moment to listen to each other.</p>
               </div>
@@ -445,7 +662,9 @@ function App() {
                 <strong>{Number(data.morningDone) + Number(data.eveningDone)}/2</strong>
               </div>
               <div className="progress-track">
-                <div style={{ width: (Number(data.morningDone) + Number(data.eveningDone)) * 50 + "%" }} />
+                <div style={{
+                  width: (Number(data.morningDone) + Number(data.eveningDone)) * 50 + "%"
+                }} />
               </div>
               <p className="muted small">Small, consistent moments build a lasting rhythm.</p>
             </section>
@@ -455,8 +674,10 @@ function App() {
               { v: evening, done: data.eveningDone, field: "eveningDone" as const, label: "EVENING", icon: <Moon size={14} /> }
             ].map((item, i) => (
               <section className={"reading-card " + (i ? "evening" : "")} key={item.label}>
-                <div className="card-top"><span className="pill">{item.icon} {item.label}</span>
-                  <span className="muted small">{i ? "End in peace" : "Start with God"}</span></div>
+                <div className="card-top">
+                  <span className="pill">{item.icon} {item.label}</span>
+                  <span className="muted small">{i ? "End in peace" : "Start with God"}</span>
+                </div>
                 <h3>{item.v[0]}</h3>
                 <blockquote>“{item.v[1]}”</blockquote>
                 <p className="reflection"><b>Reflect</b><br />{item.v[2]}</p>
@@ -464,8 +685,10 @@ function App() {
                 <button className="text-button" onClick={() => verseNote(item.v[0], item.v[1])}>
                   <PenLine size={14} /> Reflect in journal
                 </button>
-                <button className={item.done ? "secondary done" : "primary"}
-                  onClick={() => setData(d => ({ ...d, [item.field]: !item.done }))}>
+                <button
+                  className={item.done ? "secondary done" : "primary"}
+                  onClick={() => setData(d => ({ ...d, [item.field]: !item.done }))}
+                >
                   {item.done ? <><Check size={16} /> Complete</> : "Mark complete"}
                 </button>
               </section>
@@ -480,7 +703,9 @@ function App() {
                 <li><b>Study</b><span>Choose a story and connect it to real life.</span></li>
                 <li><b>Pray</b><span>Share one gratitude and one challenge.</span></li>
               </ol>
-              <button className="text-button" onClick={() => setTab("Bible study")}>Choose a Bible study <ChevronRight size={16} /></button>
+              <button className="text-button" onClick={() => navigate("Bible study")}>
+                Choose a Bible study <ChevronRight size={16} />
+              </button>
             </section>
           </div>
         )}
@@ -489,30 +714,52 @@ function App() {
           <section className="page-section">
             <p className="eyebrow">SCRIPTURE FOR REAL LIFE</p>
             <h2>Stories that shape how we live.</h2>
-            <p className="muted">Read the passage first, then explore the story, meaning and everyday application together.</p>
+            <p className="muted">
+              Read the passage first, then explore the story, meaning and everyday application together.
+            </p>
+
             <div className="lesson-layout">
               <div className="lesson-list">
                 {studies.map((s, i) => (
-                  <button key={s.title} className={study === i ? "lesson-selected" : ""} onClick={() => setStudy(i)}>
-                    <small>{s.topic}</small><b>{s.title}</b><span>{s.passage}</span>
+                  <button
+                    key={s.title}
+                    className={study === i ? "lesson-selected" : ""}
+                    onClick={() => setStudy(i)}
+                  >
+                    <small>{s.topic}</small>
+                    <b>{s.title}</b>
+                    <span>{s.passage}</span>
                   </button>
                 ))}
               </div>
+
               <article className="lesson-detail">
                 <span className="pill"><BookOpen size={14} /> {studies[study].topic}</span>
                 <h2>{studies[study].title}</h2>
                 <h4>Read: {studies[study].passage}</h4>
                 <div className="study-part"><b>The story</b><p>{studies[study].story}</p></div>
                 <div className="study-part"><b>What Scripture teaches</b><p>{studies[study].meaning}</p></div>
-                <div className="study-part life"><b>When this happens in everyday life…</b><p>{studies[study].life}</p></div>
-                <div className="prompt-box"><b>Talk about it together</b>
+                <div className="study-part life">
+                  <b>When this happens in everyday life…</b>
+                  <p>{studies[study].life}</p>
+                </div>
+                <div className="prompt-box">
+                  <b>Talk about it together</b>
                   <ol>{studies[study].questions.map(q => <li key={q}>{q}</li>)}</ol>
                 </div>
-                <div className="prompt-box practice"><b>Put it into practice</b><p>{studies[study].practice}</p></div>
-                <button className="secondary" onClick={() => verseNote(studies[study].passage, studies[study].meaning)}>
+                <div className="prompt-box practice">
+                  <b>Put it into practice</b>
+                  <p>{studies[study].practice}</p>
+                </div>
+                <button
+                  className="secondary"
+                  onClick={() => verseNote(studies[study].passage, studies[study].meaning)}
+                >
                   <PenLine size={15} /> Save reflection in journal
                 </button>
-                <p className="tiny muted">Read the full Bible passage in your preferred translation. These study notes are not a substitute for reading Scripture in context.</p>
+                <p className="tiny muted">
+                  Read the full Bible passage in your preferred translation. These study notes are not a substitute for reading Scripture in context.
+                </p>
               </article>
             </div>
           </section>
@@ -520,25 +767,49 @@ function App() {
 
         {tab === "Journal" && (
           <section className="page-section journal-page">
-            <p className="eyebrow">YOUR REFLECTIONS</p><h2>Journal.</h2>
-            <p className="muted">Create a new entry whenever you need. Saved entries can be reopened and edited.</p>
+            <p className="eyebrow">YOUR REFLECTIONS</p>
+            <h2>Journal.</h2>
+            <p className="muted">
+              Entries save automatically on this device. They are private unless you choose to share them.
+            </p>
+
             <div className="journal-layout">
               <aside className="note-list">
-                <button className="primary full" onClick={newNote}><Plus size={16} /> New entry</button>
-                {data.notes.length === 0 ? <p className="empty">No saved entries yet.</p> :
-                  data.notes.map(n => (
-                    <div className={"note-list-item " + (noteId === n.id ? "selected" : "")} key={n.id}>
-                      <button onClick={() => openNote(n)}>
-                        <b>{n.title}</b><small>{new Date(n.updatedAt).toLocaleDateString()}</small>
-                        <span>{n.body.replace(/==/g, "").slice(0, 75)}</span>
-                      </button>
-                      <button className="delete-note" title="Delete note" onClick={() => {
-                        setData(d => ({ ...d, notes: d.notes.filter(x => x.id !== n.id) }));
+                <button className="primary full" onClick={newNote}>
+                  <Plus size={16} /> New entry
+                </button>
+
+                {data.notes.length === 0 ? (
+                  <p className="empty">No saved entries yet.</p>
+                ) : data.notes.map(n => (
+                  <div
+                    className={"note-list-item " + (noteId === n.id ? "selected" : "")}
+                    key={n.id}
+                  >
+                    <button onClick={() => openNote(n)}>
+                      <b>{n.title}</b>
+                      <small>{new Date(n.updatedAt).toLocaleDateString()}</small>
+                      <span>{n.body.replace(/==/g, "").slice(0, 75)}</span>
+                      <small>{n.shared ? "Shared with partner" : "Private"}</small>
+                    </button>
+
+                    <button
+                      className="delete-note"
+                      title="Delete note"
+                      onClick={() => {
+                        setData(d => ({
+                          ...d,
+                          notes: d.notes.filter(x => x.id !== n.id)
+                        }));
                         if (noteId === n.id) newNote();
-                      }}><Trash2 size={14} /></button>
-                    </div>
-                  ))}
+                      }}
+                    >
+                      <Trash2 size={14} />
+                    </button>
+                  </div>
+                ))}
               </aside>
+
               <div className="note-editor">
                 <div className="toolbar">
                   <span><PenLine size={16} /> {noteId ? "Edit entry" : "New entry"}</span>
@@ -546,18 +817,57 @@ function App() {
                     <Highlighter size={14} /> Highlight selected text
                   </button>
                 </div>
-                <input className="note-title-input" value={noteTitle}
-                  onChange={e => setNoteTitle(e.target.value)} placeholder="Entry title" />
-                <textarea ref={setEditor} className="journal-editor" value={noteBody}
-                  onChange={e => setNoteBody(e.target.value)}
-                  placeholder={"Write your thoughts, prayers or questions…\n\nSelect a sentence, then tap Highlight selected text."} />
-                <div className="highlight-preview"><small>HIGHLIGHT PREVIEW</small>
+
+                <input
+                  className="note-title-input"
+                  value={noteTitle}
+                  onChange={e => {
+                    setNoteTitle(e.target.value);
+                    setNoteTouched(true);
+                  }}
+                  placeholder="Entry title"
+                />
+
+                <textarea
+                  ref={setEditor}
+                  className="journal-editor"
+                  value={noteBody}
+                  onChange={e => {
+                    setNoteBody(e.target.value);
+                    setNoteTouched(true);
+                  }}
+                  placeholder={"Write your thoughts, prayers or questions…\n\nSelect a sentence, then tap Highlight selected text."}
+                />
+
+                <div className="highlight-preview">
+                  <small>HIGHLIGHT PREVIEW</small>
                   <p>{noteBody ? marked(noteBody) : "Highlighted selections will appear here."}</p>
                 </div>
+
                 <div className="editor-actions">
-                  <button className="primary" onClick={saveNote}><Save size={15} /> Save entry</button>
-                  {noteId && <button className="secondary" onClick={newNote}>New entry</button>}
+                  <button className="primary" onClick={saveNote}>
+                    <Save size={15} /> Save entry
+                  </button>
+
+                  {noteId && (
+                    <button className="secondary" onClick={toggleShare}>
+                      <Users size={15} />
+                      {data.notes.find(n => n.id === noteId)?.shared
+                        ? "Make private"
+                        : "Share with partner"}
+                    </button>
+                  )}
+
+                  {noteId && (
+                    <button className="secondary" onClick={newNote}>New entry</button>
+                  )}
                 </div>
+
+                <p className="tiny muted">
+                  {data.notes.find(n => n.id === noteId)?.shared
+                    ? "This entry is shared with your partner."
+                    : "This entry is private and stored on this device."}
+                </p>
               </div>
             </div>
           </section>
@@ -565,58 +875,113 @@ function App() {
 
         {tab === "Prayer list" && (
           <section className="page-section">
-            <p className="eyebrow">BRING IT TO GOD</p><h2>Your prayer list.</h2>
-            <p className="muted">Keep the people and situations you are praying for in view. This list is shared when you connect.</p>
+            <p className="eyebrow">BRING IT TO GOD</p>
+            <h2>Your prayer list.</h2>
+            <p className="muted">Your prayer list is saved locally and shared when you connect.</p>
+
             <div className="add-row">
-              <input value={prayer} onChange={e => setPrayer(e.target.value)}
-                onKeyDown={e => e.key === "Enter" && addPrayer()} placeholder="Add a prayer or person…" />
-              <button className="primary" onClick={addPrayer}><Plus size={16} /> Add</button>
+              <input
+                value={prayer}
+                onChange={e => setPrayer(e.target.value)}
+                onKeyDown={e => e.key === "Enter" && addPrayer()}
+                placeholder="Add a prayer or person…"
+              />
+              <button className="primary" onClick={addPrayer}>
+                <Plus size={16} /> Add
+              </button>
             </div>
+
             <div className="prayer-list">
-              {data.prayers.length === 0 ? <p className="empty">Your list is empty. Add something you would like to pray about.</p> :
-                data.prayers.map((p, i) => (
-                  <div className="prayer-item" key={i}><Heart size={17} /><span>{p}</span>
-                    <button className="text-button" onClick={() => setData(d => ({ ...d, prayers: d.prayers.filter((_, j) => i !== j) }))}>Remove</button>
-                  </div>
-                ))}
+              {data.prayers.length === 0 ? (
+                <p className="empty">Your list is empty. Add something you would like to pray about.</p>
+              ) : data.prayers.map((p, i) => (
+                <div className="prayer-item" key={i}>
+                  <Heart size={17} />
+                  <span>{p}</span>
+                  <button
+                    className="text-button"
+                    onClick={() => setData(d => ({
+                      ...d,
+                      prayers: d.prayers.filter((_, j) => i !== j)
+                    }))}
+                  >
+                    Remove
+                  </button>
+                </div>
+              ))}
             </div>
           </section>
         )}
 
         {tab === "Together" && (
           <section className="page-section">
-            <p className="eyebrow">WALKING SIDE BY SIDE</p><h2>Your shared space.</h2>
-            <p className="muted">Connect two devices with a pairing code. Your journal, prayers and daily progress will sync.</p>
+            <p className="eyebrow">WALKING SIDE BY SIDE</p>
+            <h2>Your shared space.</h2>
+            <p className="muted">
+              Connect two devices with a pairing code. Daily progress, prayers and selected journal entries will sync.
+            </p>
+
             <div className="together-card">
               <Users size={25} />
-              {coupleId ? <>
-                <h3>You are connected</h3><p>Share this code with your partner if they have not joined yet.</p>
-                <div className="invite-code">{invite || "CONNECTED"}</div>
-                <button className="secondary" onClick={() => {
-                  void navigator.clipboard?.writeText(invite);
-                  setStatus("Pairing code copied.");
-                }}><Copy size={15} /> Copy pairing code</button>
-              </> : <>
-                <h3>Create a shared space</h3>
-                <p>Create a code on one device and enter it on your partner’s device.</p>
-                <button className="primary" disabled={busy} onClick={() => void createPair()}>
-                  <Link2 size={15} /> {busy ? "Please wait…" : "Create pairing code"}
-                </button>
-                <div className="join-divider">OR JOIN WITH A CODE</div>
-                <label>Partner’s pairing code
-                  <input value={joinCode} onChange={e => setJoinCode(e.target.value.toUpperCase())}
-                    placeholder="Enter the 8-character code" />
-                </label>
-                <button className="secondary" disabled={busy || !joinCode.trim()} onClick={() => void joinPair()}>
-                  <Users size={15} /> Join shared space
-                </button>
-              </>}
+
+              {coupleId ? (
+                <>
+                  <h3>You are connected</h3>
+                  <p>Share this code with your partner if they have not joined yet.</p>
+                  <div className="invite-code">{invite || "CONNECTED"}</div>
+                  <button
+                    className="secondary"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(invite);
+                      setStatus("Pairing code copied.");
+                    }}
+                  >
+                    <Copy size={15} /> Copy pairing code
+                  </button>
+                </>
+              ) : (
+                <>
+                  <h3>Create a shared space</h3>
+                  <p>Create a code on one device and enter it on your partner’s device.</p>
+
+                  <button
+                    className="primary"
+                    disabled={busy}
+                    onClick={() => void createPair()}
+                  >
+                    <Link2 size={15} /> {busy ? "Please wait…" : "Create pairing code"}
+                  </button>
+
+                  <div className="join-divider">OR JOIN WITH A CODE</div>
+
+                  <label>Partner’s pairing code
+                    <input
+                      value={joinCode}
+                      onChange={e => setJoinCode(e.target.value.toUpperCase())}
+                      placeholder="Enter the 8-character code"
+                    />
+                  </label>
+
+                  <button
+                    className="secondary"
+                    disabled={busy || !joinCode.trim()}
+                    onClick={() => void joinPair()}
+                  >
+                    <Users size={15} /> Join shared space
+                  </button>
+                </>
+              )}
             </div>
-            <p className="tiny muted">Pairing requires the Supabase SQL setup and Anonymous sign-ins to be enabled.</p>
+
+            <p className="tiny muted">
+              Pairing requires the Supabase SQL setup and Anonymous sign-ins to be enabled.
+            </p>
           </section>
         )}
 
-        <footer>“Let all that you do be done in love.” <b>1 Corinthians 16:14</b></footer>
+        <footer>
+          “Let all that you do be done in love.” <b>1 Corinthians 16:14</b>
+        </footer>
       </main>
     </div>
   );
